@@ -16,9 +16,9 @@ const PalmTip = () => (
   }}>
     <Lightbulb size={18} color="var(--primary-color)" style={{ flexShrink: 0, marginTop: '2px' }} />
     <p style={{ margin: 0, fontSize: '0.9rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
-      Hold your <strong style={{ color: 'var(--text-main)' }}>open palm flat</strong> facing the camera,
-      about <strong style={{ color: 'var(--text-main)' }}>20–30 cm</strong> away.
-      The system detects any orientation — just keep your fingers spread and palm visible.
+      Hold your <strong style={{ color: 'var(--text-main)' }}>open palm close to the camera</strong> so it
+      <strong style={{ color: 'var(--text-main)' }}> fills the frame</strong>.
+      Keep fingers slightly apart. Ensure the area is <strong style={{ color: 'var(--text-main)' }}>well-lit</strong>.
     </p>
   </div>
 );

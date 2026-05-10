@@ -1,17 +1,19 @@
 import cv2
 import numpy as np
 import base64
-from skimage.morphology import skeletonize   # kept for visualization only
 
 # ---- AKAZE descriptor (rotation + scale invariant) ----
-_akaze = cv2.AKAZE_create()
+_akaze = cv2.AKAZE_create(
+    descriptor_type=cv2.AKAZE_DESCRIPTOR_MLDB,
+    descriptor_size=0,
+    descriptor_channels=3,
+    threshold=0.0003,   # Lower → more keypoints on low-texture palms
+    nOctaves=4,
+    nOctaveLayers=4,
+)
 
 # ---- BFMatcher for binary AKAZE descriptors ----
 _bf = cv2.BFMatcher(cv2.NORM_HAMMING)
-
-# ---- Skin colour bounds in YCrCb space ----
-_SKIN_LOWER = np.array([0,   133,  77], dtype=np.uint8)
-_SKIN_UPPER = np.array([255, 173, 127], dtype=np.uint8)
 
 
 def base64_to_cv2(base64_str: str):
@@ -23,116 +25,182 @@ def base64_to_cv2(base64_str: str):
     return cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
 
 
-def _detect_palm_roi(img):
+def _is_likely_palm(gray: np.ndarray) -> bool:
     """
-    Detects the hand/palm using skin-colour segmentation (YCrCb).
-    Returns a 256×256 orientation-normalised palm crop, or None.
+    Lightweight check to confirm the frame contains a palm-like texture.
+    Works for close-cropped, dark/IR, or colour webcam images.
+
+    Criteria (ANY must pass):
+      A) Enough variance  — a palm has gradients (lines/veins/ridges).
+      B) Edge density     — palm lines produce noticeable edges.
+      C) CLAHE histogram  — after contrast enhancement, peak is not at extremes.
     """
-    img_h, img_w = img.shape[:2]
-    img_area     = img_h * img_w
+    h, w = gray.shape
+    if h < 32 or w < 32:
+        return False
 
-    # Skin segmentation
-    ycrcb     = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
-    skin_mask = cv2.inRange(ycrcb, _SKIN_LOWER, _SKIN_UPPER)
+    # --- A: variance ---
+    var = float(np.var(gray))
+    if var > 80:          # palm always has some texture variance
+        return True
 
-    # Morphological cleanup
-    k_big   = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-    k_small = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7,  7))
-    skin_mask = cv2.morphologyEx(skin_mask, cv2.MORPH_CLOSE, k_big)
-    skin_mask = cv2.morphologyEx(skin_mask, cv2.MORPH_OPEN,  k_small)
-    skin_mask = cv2.dilate(skin_mask, k_big, iterations=1)
+    # --- B: edge density ---
+    edges = cv2.Canny(gray, 20, 60)
+    edge_ratio = np.count_nonzero(edges) / (h * w)
+    if edge_ratio > 0.02:   # at least 2 % edge pixels
+        return True
 
-    # Largest skin contour
-    contours, _ = cv2.findContours(skin_mask, cv2.RETR_EXTERNAL,
-                                    cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
+    # --- C: CLAHE peak not at extremes ---
+    clahe = cv2.createCLAHE(clipLimit=4.0, tileGridSize=(8, 8))
+    enh   = clahe.apply(gray)
+    hist  = cv2.calcHist([enh], [0], None, [256], [0, 256]).flatten()
+    peak  = int(np.argmax(hist))
+    if 10 < peak < 245:     # peak not stuck at black or white
+        return True
+
+    return False
+
+
+def _apply_gamma(img: np.ndarray, gamma: float = 1.5) -> np.ndarray:
+    """Brighten dark regions via gamma correction (gamma > 1 brightens)."""
+    inv_gamma = 1.0 / gamma
+    table = np.array([
+        ((i / 255.0) ** inv_gamma) * 255
+        for i in range(256)
+    ], dtype=np.uint8)
+    return cv2.LUT(img, table)
+
+
+def _unsharp_mask(img: np.ndarray, radius: int = 3, amount: float = 2.5) -> np.ndarray:
+    """Unsharp masking: sharpens edges (palm lines) aggressively."""
+    blurred = cv2.GaussianBlur(img, (radius * 2 + 1, radius * 2 + 1), 0)
+    sharpened = cv2.addWeighted(img, 1.0 + amount, blurred, -amount, 0)
+    return np.clip(sharpened, 0, 255).astype(np.uint8)
+
+
+def _preprocess_palm(img: np.ndarray) -> np.ndarray | None:
+    """
+    Converts a close-cropped palm image (full-frame or nearly full-frame)
+    into a normalised 256×256 grayscale patch ready for AKAZE.
+
+    Pipeline (boosted for low-quality webcams):
+      1. Resize to 512×512
+      2. Convert to grayscale
+      3. Gamma correction — brighten dark/shadowy captures
+      4. CLAHE pass 1 — very strong, brings out faint lines
+      5. Unsharp masking — sharpens palm crease edges
+      6. Bilateral filter — smooths noise while preserving edges
+      7. CLAHE pass 2 — medium, redistributes histogram
+      8. Top-hat transform — isolates fine line structures
+      9. Blend original enhanced + top-hat to amplify lines
+     10. Resize to 256×256
+    """
+    if img is None:
         return None
 
-    largest = max(contours, key=cv2.contourArea)
-    area    = cv2.contourArea(largest)
+    # 1. Normalise input resolution
+    resized = cv2.resize(img, (512, 512), interpolation=cv2.INTER_AREA)
 
-    # Palm must be at least 5 % of the frame
-    if area < img_area * 0.05:
-        return None
+    # 2. Grayscale
+    gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)
 
-    M = cv2.moments(largest)
-    if M['m00'] == 0:
-        return None
+    # 3. Gamma correction — lift shadow regions so lines become visible
+    gamma_corrected = _apply_gamma(gray, gamma=1.6)
 
-    cx = int(M['m10'] / M['m00'])
-    cy = int(M['m01'] / M['m00'])
+    # 4. CLAHE pass 1 — aggressive, high clip limit for low-contrast webcam feeds
+    clahe1 = cv2.createCLAHE(clipLimit=12.0, tileGridSize=(8, 8))
+    enh1   = clahe1.apply(gamma_corrected)
 
-    # Principal-axis angle from second moments
-    mu20 = M['mu20'] / M['m00']
-    mu02 = M['mu02'] / M['m00']
-    mu11 = M['mu11'] / M['m00']
-    angle = 0.5 * np.degrees(np.arctan2(2.0 * mu11, mu20 - mu02))
+    # 5. Unsharp mask — make palm creases crisp
+    sharp = _unsharp_mask(enh1, radius=2, amount=2.0)
 
-    # Rotate so the palm is upright
-    rot_mat = cv2.getRotationMatrix2D((cx, cy), angle, 1.0)
-    rotated = cv2.warpAffine(img, rot_mat, (img_w, img_h),
-                              flags=cv2.INTER_LINEAR,
-                              borderMode=cv2.BORDER_REFLECT)
+    # 6. Bilateral filter — reduce sensor noise without blurring lines
+    bilat = cv2.bilateralFilter(sharp, d=9, sigmaColor=40, sigmaSpace=40)
 
-    # Square crop around palm centroid
-    crop_half = max(int(np.sqrt(area) * 0.55), 80)
-    x1 = max(0, cx - crop_half)
-    y1 = max(0, cy - crop_half)
-    x2 = min(img_w, cx + crop_half)
-    y2 = min(img_h, cy + crop_half)
+    # 7. CLAHE pass 2 — equalise again after sharpening
+    clahe2 = cv2.createCLAHE(clipLimit=6.0, tileGridSize=(16, 16))
+    enh2   = clahe2.apply(bilat)
 
-    roi = rotated[y1:y2, x1:x2]
-    if roi.size == 0 or roi.shape[0] < 32 or roi.shape[1] < 32:
-        return None
+    # 8. Top-hat transform — isolates fine dark lines (creases) on bright palm
+    kernel  = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+    tophat  = cv2.morphologyEx(enh2, cv2.MORPH_BLACKHAT, kernel)
 
-    return cv2.resize(roi, (256, 256))
+    # 9. Blend: add top-hat lines back into enhanced image (amplifies lines)
+    blended = cv2.addWeighted(enh2, 1.0, tophat, 1.5, 0)
+    blended = np.clip(blended, 0, 255).astype(np.uint8)
+
+    # 10. Resize to feature-extraction resolution
+    final = cv2.resize(blended, (256, 256), interpolation=cv2.INTER_AREA)
+    return final
 
 
 def extract_features(img):
     """
-    Palm feature extraction pipeline:
-      1. Skin-colour palm detection / rejection
-      2. Orientation-normalised 256×256 crop
-      3. Grayscale → CLAHE → Gaussian blur   (stable base image)
-      4. AKAZE keypoints + descriptors        (rotation-invariant matching)
+    Palm feature extraction pipeline for close-cropped palm images.
 
-    Visualisation image uses adaptive threshold (shows vein structure).
+    Steps:
+      1. Basic image validity check
+      2. Grayscale + _is_likely_palm gate
+      3. _preprocess_palm  → normalised 256×256 grayscale
+      4. AKAZE keypoints + descriptors
 
     Returns (keypoints, descriptors, processed_base64) or (None, None, None).
     """
     if img is None:
         return None, None, None
 
-    # ---- 1 & 2: palm detection + crop ----
-    palm_roi = _detect_palm_roi(img)
-    if palm_roi is None:
+    # Quick grayscale for the palm check
+    gray_raw = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if not _is_likely_palm(gray_raw):
+        print("[vision] Palm check failed – image does not look like a palm.")
         return None, None, None
 
-    # ---- 3: grayscale ----
-    gray = cv2.cvtColor(palm_roi, cv2.COLOR_BGR2GRAY)
+    # Preprocess
+    processed = _preprocess_palm(img)
+    if processed is None:
+        return None, None, None
 
-    # ---- 4: CLAHE (boosts palm-line/vein contrast) ----
-    clahe    = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
-    enhanced = clahe.apply(gray)
+    # AKAZE
+    keypoints, descriptors = _akaze.detectAndCompute(processed, None)
 
-    # ---- 5: gentle blur (stabilise descriptor across captures) ----
-    blur = cv2.GaussianBlur(enhanced, (3, 3), 0)
-
-    # ---- 6: AKAZE on the enhanced grayscale (NOT the skeleton) ----
-    keypoints, descriptors = _akaze.detectAndCompute(blur, None)
-
-    print(f"[vision] keypoints detected: {len(keypoints) if keypoints else 0}, "
-          f"descriptors: {len(descriptors) if descriptors is not None else 0}")
-
-    # ---- Visualisation: adaptive threshold to show palm lines ----
-    vis = cv2.adaptiveThreshold(
-        blur, 255,
-        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-        cv2.THRESH_BINARY_INV,
-        11, 2
+    print(
+        f"[vision] keypoints={len(keypoints) if keypoints else 0}, "
+        f"descriptors={len(descriptors) if descriptors is not None else 0}"
     )
-    _, buffer = cv2.imencode('.jpg', vis)
-    processed_base64 = base64.b64encode(buffer).decode('utf-8')
+
+    # --- Visualisation: glowing palm line map ---
+    # 1. Extract crease lines with Canny on the enhanced image
+    edges = cv2.Canny(processed, threshold1=30, threshold2=80)
+
+    # 2. Dilate lines slightly so they're clearly visible (not 1-px thin)
+    line_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2, 2))
+    edges_thick = cv2.dilate(edges, line_kernel, iterations=1)
+
+    # 3. Soft glow: blur a copy and blend for bloom effect
+    glow = cv2.GaussianBlur(edges_thick, (7, 7), 0)
+    glow_blend = cv2.addWeighted(edges_thick, 0.8, glow, 0.6, 0)
+    glow_blend = np.clip(glow_blend, 0, 255).astype(np.uint8)
+
+    # 4. Dark background with the enhanced grayscale dimly visible
+    dark_bg = (processed.astype(np.float32) * 0.12).astype(np.uint8)
+    dark_bg_bgr = cv2.cvtColor(dark_bg, cv2.COLOR_GRAY2BGR)
+
+    # 5. Colour the lines bright green-cyan (BGR: 180, 255, 60)
+    line_mask = glow_blend.astype(np.float32) / 255.0
+    green_layer = np.zeros_like(dark_bg_bgr, dtype=np.float32)
+    green_layer[:, :, 0] = line_mask * 120   # B
+    green_layer[:, :, 1] = line_mask * 255   # G
+    green_layer[:, :, 2] = line_mask * 40    # R
+
+    # 6. Composite: background + green lines
+    vis_bgr = np.clip(dark_bg_bgr.astype(np.float32) + green_layer, 0, 255).astype(np.uint8)
+
+    # 7. Overlay a subtle scan-line grid for a sci-fi look
+    for y in range(0, vis_bgr.shape[0], 8):
+        vis_bgr[y, :, 1] = np.clip(vis_bgr[y, :, 1].astype(np.int32) + 8, 0, 255).astype(np.uint8)
+
+    _, buffer = cv2.imencode(".jpg", vis_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    processed_base64 = base64.b64encode(buffer).decode("utf-8")
 
     return keypoints, descriptors, processed_base64
 
@@ -140,7 +208,7 @@ def extract_features(img):
 def compare_features(desc1, desc2):
     """
     kNN match + Lowe's ratio test on AKAZE descriptors.
-    Returns good-match count.
+    Returns number of good matches.
     """
     if desc1 is None or desc2 is None:
         return 0
@@ -149,12 +217,12 @@ def compare_features(desc1, desc2):
 
     try:
         knn_matches  = _bf.knnMatch(desc1, desc2, k=2)
-        good_matches = []
-        for pair in knn_matches:
-            if len(pair) == 2:
-                m, n = pair
-                if m.distance < 0.75 * n.distance:
-                    good_matches.append(m)
+        good_matches = [
+            m for pair in knn_matches
+            if len(pair) == 2
+            for m, n in [pair]
+            if m.distance < 0.75 * n.distance
+        ]
         return len(good_matches)
     except Exception as e:
         print(f"[vision] matching error: {e}")

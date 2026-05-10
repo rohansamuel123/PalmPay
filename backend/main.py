@@ -57,12 +57,12 @@ async def register(req: RegisterRequest):
     if descriptors is None:
         raise HTTPException(
             status_code=400,
-            detail="No palm detected. Please hold your open palm clearly in front of the camera."
+            detail="Palm not detected. Fill the frame with your open palm (close-up), ensure good lighting."
         )
-    if len(descriptors) < 20:
+    if len(descriptors) < 10:
         raise HTTPException(
             status_code=400,
-            detail="Not enough palm features extracted. Try better lighting and keep your palm flat."
+            detail="Too few palm features. Move closer, keep palm flat and well-lit."
         )
     
     profile_id = str(uuid.uuid4())
@@ -87,7 +87,7 @@ async def recognize(req: RecognizeRequest):
     if descriptors is None:
         raise HTTPException(
             status_code=400,
-            detail="No palm detected. Please hold your open palm clearly in front of the camera."
+            detail="Palm not detected. Fill the frame with your open palm (close-up), ensure good lighting."
         )
     
     best_match_name = None
@@ -101,8 +101,8 @@ async def recognize(req: RecognizeRequest):
             best_match_score = score
             best_match_name = data["name"]
             
-    # Threshold tuned for AKAZE + Lowe's ratio test on CLAHE-enhanced grayscale
-    THRESHOLD = 8
+    # Threshold tuned for close-crop AKAZE + Lowe's ratio test
+    THRESHOLD = 5
     print(f"[recognize] best='{best_match_name}' score={best_match_score} threshold={THRESHOLD}")
     if best_match_name and best_match_score > THRESHOLD:
         return {"match": True, "name": best_match_name, "score": best_match_score, "processed_image": processed_base64}
